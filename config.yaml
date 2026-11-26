@@ -4,3 +4,4 @@ repo_mode: "real"
 package_version: "1.21.2-2ubuntu1"
 output_filename: "wget_deps.png"
 max_depth: 3
+filter_substring: ""

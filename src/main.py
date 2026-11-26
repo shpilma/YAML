@@ -76,6 +76,7 @@ def validate_config(config: dict) -> dict:
     validated["max_depth"] = validate_int(
         config, "max_depth", MIN_DEPTH
     )
+    validated["filter_substring"] = config.get("filter_substring", "")
     return validated
 
 
@@ -168,8 +169,8 @@ def load_test_repo(path: str) -> dict:
 
 
 def build_dependency_graph(root_pkg: str, max_depth: int,
-                           packages_data: dict) -> dict:
-    """Build dependency graph using iterative DFS."""
+                           filter_str: str, packages_data: dict) -> dict:
+    """Build forward dependency graph using iterative DFS."""
     graph = {}
     min_depths = {root_pkg: START_DEPTH}
     stack = [(root_pkg, START_DEPTH)]
@@ -184,6 +185,8 @@ def build_dependency_graph(root_pkg: str, max_depth: int,
             graph[current_pkg] = packages_data.get(current_pkg, [])
         
         for dep in graph[current_pkg]:
+            if filter_str and filter_str in dep:
+                continue
             new_depth = depth + 1
             if dep not in min_depths or new_depth < min_depths[dep]:
                 min_depths[dep] = new_depth
@@ -192,9 +195,48 @@ def build_dependency_graph(root_pkg: str, max_depth: int,
     return graph
 
 
-def print_graph(graph: dict) -> None:
-    """Print the dependency graph."""
-    print("=== Dependency Graph ===")
+def build_reverse_graph(graph: dict) -> dict:
+    """Invert the dependency graph to find reverse edges."""
+    reverse_graph = {}
+    for pkg, deps in graph.items():
+        for dep in deps:
+            if dep not in reverse_graph:
+                reverse_graph[dep] = []
+            reverse_graph[dep].append(pkg)
+    return reverse_graph
+
+
+def build_reverse_deps(root_pkg: str, max_depth: int,
+                       filter_str: str, reverse_graph: dict) -> dict:
+    """Build reverse dependency graph using iterative DFS."""
+    result = {}
+    min_depths = {root_pkg: START_DEPTH}
+    stack = [(root_pkg, START_DEPTH)]
+
+    while stack:
+        current_pkg, depth = stack.pop()
+        
+        if depth > max_depth:
+            continue
+        
+        if current_pkg not in result:
+            result[current_pkg] = reverse_graph.get(current_pkg, [])
+        
+        for parent in result[current_pkg]:
+            if filter_str and filter_str in parent:
+                continue
+            new_depth = depth + 1
+            if parent not in min_depths or new_depth < min_depths[parent]:
+                min_depths[parent] = new_depth
+                stack.append((parent, new_depth))
+                
+    return result
+
+
+def print_graph(graph: dict, is_reverse: bool = False) -> None:
+    """Print the dependency graph in a formatted way."""
+    title = "Reverse Dependencies" if is_reverse else "Dependency Graph"
+    print(f"=== {title} ===")
     for pkg, deps in graph.items():
         dep_str = ", ".join(deps) if deps else "none"
         print(f"{pkg} -> {dep_str}")
@@ -211,11 +253,15 @@ def print_parameters(params: dict) -> None:
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="Dependency graph visualizer. Stage 3."
+        description="Dependency graph visualizer. Stage 4."
     )
     parser.add_argument(
         "-c", "--config", required=True,
         help="Path to YAML configuration file"
+    )
+    parser.add_argument(
+        "-r", "--reverse", action="store_true",
+        help="Output reverse dependencies instead of forward"
     )
     return parser.parse_args()
 
@@ -238,13 +284,25 @@ def main() -> None:
                 valid_config["repo_url"]
             )
             
-        graph = build_dependency_graph(
+        forward_graph = build_dependency_graph(
             valid_config["package_name"],
             valid_config["max_depth"],
+            valid_config["filter_substring"],
             packages_data
         )
-        print_graph(graph)
-        
+
+        if args.reverse:
+            rev_graph = build_reverse_graph(forward_graph)
+            result = build_reverse_deps(
+                valid_config["package_name"],
+                valid_config["max_depth"],
+                valid_config["filter_substring"],
+                rev_graph
+            )
+            print_graph(result, is_reverse=True)
+        else:
+            print_graph(forward_graph, is_reverse=False)
+            
     except ConfigError as err:
         print(f"Error: {err}", file=sys.stderr)
         sys.exit(1)
