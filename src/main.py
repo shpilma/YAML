@@ -1,6 +1,7 @@
 import argparse
 import gzip
 import os
+import subprocess
 import sys
 import urllib.request
 import yaml
@@ -9,6 +10,8 @@ MIN_DEPTH = 1
 VALID_MODES = ("real", "test")
 START_DEPTH = 0
 SEPARATOR = ":"
+TEST_VERSION = "1.0"
+UNKNOWN_VERSION = "?"
 
 
 class ConfigError(Exception):
@@ -139,13 +142,17 @@ def parse_depends_string(depends: str) -> list:
 
 
 def build_packages_data(packages: list) -> dict:
-    """Convert list of packages into a name-to-dependencies mapping."""
+    """Convert list of packages into a mapping with versions and deps."""
     packages_data = {}
     for pkg in packages:
         name = pkg.get("Package")
         if name:
+            version = pkg.get("Version", UNKNOWN_VERSION)
             depends = pkg.get("Depends", "")
-            packages_data[name] = parse_depends_string(depends)
+            packages_data[name] = {
+                "version": version,
+                "deps": parse_depends_string(depends)
+            }
     return packages_data
 
 
@@ -161,8 +168,10 @@ def load_test_repo(path: str) -> dict:
                 if SEPARATOR in line:
                     pkg, deps = line.split(SEPARATOR, 1)
                     pkg_name = pkg.strip()
-                    deps_list = deps.strip().split()
-                    graph[pkg_name] = deps_list
+                    graph[pkg_name] = {
+                        "version": TEST_VERSION,
+                        "deps": deps.strip().split()
+                    }
     except FileNotFoundError:
         raise ConfigError(f"Test repo file not found: {path}")
     return graph
@@ -182,7 +191,8 @@ def build_dependency_graph(root_pkg: str, max_depth: int,
             continue
         
         if current_pkg not in graph:
-            graph[current_pkg] = packages_data.get(current_pkg, [])
+            info = packages_data.get(current_pkg, {"deps": []})
+            graph[current_pkg] = info.get("deps", [])
         
         for dep in graph[current_pkg]:
             if filter_str and filter_str in dep:
@@ -233,13 +243,49 @@ def build_reverse_deps(root_pkg: str, max_depth: int,
     return result
 
 
-def print_graph(graph: dict, is_reverse: bool = False) -> None:
-    """Print the dependency graph in a formatted way."""
-    title = "Reverse Dependencies" if is_reverse else "Dependency Graph"
-    print(f"=== {title} ===")
+def generate_plantuml(graph: dict, packages_data: dict) -> str:
+    """Generate PlantUML text representation of the graph."""
+    lines = ["@startuml", "skinparam componentStyle rectangle"]
     for pkg, deps in graph.items():
-        dep_str = ", ".join(deps) if deps else "none"
-        print(f"{pkg} -> {dep_str}")
+        pkg_ver = packages_data.get(pkg, {}).get(
+            "version", UNKNOWN_VERSION
+        )
+        pkg_label = f"{pkg} : {pkg_ver}"
+        
+        if not deps:
+            lines.append(f"[{pkg_label}]")
+            
+        for dep in deps:
+            dep_ver = packages_data.get(dep, {}).get(
+                "version", UNKNOWN_VERSION
+            )
+            dep_label = f"{dep} : {dep_ver}"
+            lines.append(f"[{pkg_label}] --> [{dep_label}]")
+            
+    lines.append("@enduml")
+    return "\n".join(lines)
+
+
+def save_image(puml_content: str, filename: str) -> None:
+    """Save PlantUML text and try to render it as PNG."""
+    base_name = os.path.splitext(filename)[0]
+    puml_file = f"{base_name}.puml"
+    
+    with open(puml_file, "w", encoding="utf-8") as file:
+        file.write(puml_content)
+        
+    print(f"PlantUML code saved to {puml_file}")
+    
+    try:
+        subprocess.run(
+            ["plantuml", "-tpng", puml_file],
+            check=True, capture_output=True
+        )
+        print(f"Image successfully rendered to {filename}")
+    except Exception:
+        print(f"Warning: Could not render {filename}.")
+        print("Ensure PlantUML is installed and added to PATH.")
+        print(f"You can render manually: plantuml -tpng {puml_file}")
 
 
 def print_parameters(params: dict) -> None:
@@ -250,10 +296,47 @@ def print_parameters(params: dict) -> None:
     print("=================================")
 
 
+def get_data(config: dict) -> dict:
+    """Load package data based on config mode."""
+    if config["repo_mode"] == "real":
+        raw_data = fetch_repo_data(config["repo_url"])
+        packages = parse_packages_file(raw_data)
+        return build_packages_data(packages)
+    return load_test_repo(config["repo_url"])
+
+
+def get_target_graph(config: dict, reverse: bool,
+                     packages_data: dict) -> dict:
+    """Build either forward or reverse dependency graph."""
+    forward = build_dependency_graph(
+        config["package_name"],
+        config["max_depth"],
+        config["filter_substring"],
+        packages_data
+    )
+    if reverse:
+        rev_graph = build_reverse_graph(forward)
+        return build_reverse_deps(
+            config["package_name"],
+            config["max_depth"],
+            config["filter_substring"],
+            rev_graph
+        )
+    return forward
+
+
+def process_visualization(config: dict, reverse: bool) -> None:
+    """Load data, build graph, and save visualization."""
+    packages_data = get_data(config)
+    graph = get_target_graph(config, reverse, packages_data)
+    puml_code = generate_plantuml(graph, packages_data)
+    save_image(puml_code, config["output_filename"])
+
+
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="Dependency graph visualizer. Stage 4."
+        description="Dependency graph visualizer. Stage 5."
     )
     parser.add_argument(
         "-c", "--config", required=True,
@@ -272,37 +355,8 @@ def main() -> None:
     try:
         raw_config = load_yaml(args.config)
         valid_config = validate_config(raw_config)
-        
         print_parameters(valid_config)
-        
-        if valid_config["repo_mode"] == "real":
-            raw_data = fetch_repo_data(valid_config["repo_url"])
-            packages = parse_packages_file(raw_data)
-            packages_data = build_packages_data(packages)
-        else:
-            packages_data = load_test_repo(
-                valid_config["repo_url"]
-            )
-            
-        forward_graph = build_dependency_graph(
-            valid_config["package_name"],
-            valid_config["max_depth"],
-            valid_config["filter_substring"],
-            packages_data
-        )
-
-        if args.reverse:
-            rev_graph = build_reverse_graph(forward_graph)
-            result = build_reverse_deps(
-                valid_config["package_name"],
-                valid_config["max_depth"],
-                valid_config["filter_substring"],
-                rev_graph
-            )
-            print_graph(result, is_reverse=True)
-        else:
-            print_graph(forward_graph, is_reverse=False)
-            
+        process_visualization(valid_config, args.reverse)
     except ConfigError as err:
         print(f"Error: {err}", file=sys.stderr)
         sys.exit(1)

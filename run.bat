@@ -1,2 +1,2 @@
-py src\main.py -c config_test.yaml
+py src\main.py -c config.yaml
 pause
